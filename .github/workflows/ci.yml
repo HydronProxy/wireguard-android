@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - release/**
+  pull_request:
+    branches:
+      - release/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          add-job-summary: never
+
+      - name: Run tests
+        run: ./gradlew :tunnel:testDebugUnitTest
+
+  build:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          add-job-summary: never
+
+      - name: Build AAR
+        run: ./gradlew :tunnel:assembleRelease
+
+      - name: Rename AAR
+        run: mv tunnel/build/outputs/aar/tunnel-release.aar tunnel/build/outputs/aar/wireguard-android.aar
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: wireguard-android
+          path: tunnel/build/outputs/aar/wireguard-android.aar
+          if-no-files-found: error
