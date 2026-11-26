@@ -12,6 +12,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GO_VPN_LIB_TAG: 20261126
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -29,6 +32,14 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
         with:
           add-job-summary: never
+
+      - name: Download go-vpn-lib
+        uses: robinraju/release-downloader@v1
+        with:
+          repository: HydronProxy/go-vpn-lib
+          tag: ${{ env.GO_VPN_LIB_TAG }}
+          fileName: go-vpn-lib.aar
+          out-file-path: tunnel/libs
 
       - name: Run tests
         run: ./gradlew :tunnel:testDebugUnitTest
@@ -50,6 +61,14 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
         with:
           add-job-summary: never
+
+      - name: Download go-vpn-lib
+        uses: robinraju/release-downloader@v1
+        with:
+          repository: HydronProxy/go-vpn-lib
+          tag: ${{ env.GO_VPN_LIB_TAG }}
+          fileName: go-vpn-lib.aar
+          out-file-path: tunnel/libs
 
       - name: Build AAR
         run: ./gradlew :tunnel:assembleRelease

@@ -1,0 +1,3 @@
+# Ignore compiled binaries copied locally or downloaded by CI.
+*
+!.gitignore

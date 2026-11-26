@@ -62,6 +62,8 @@ dependencies {
     implementation(libs.androidx.annotation)
     implementation(libs.androidx.collection)
     compileOnly(libs.jsr305)
-    compileOnly("me.proton.vpn:go-vpn-lib:0.1.62")
+    // go-vpn-lib provides the proxy-based WgAndroid API.
+    // Copy a local build here, or let CI download a pinned release.
+    compileOnly(files("libs/go-vpn-lib.aar"))
     testImplementation(libs.junit)
 }

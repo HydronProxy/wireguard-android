@@ -5,11 +5,6 @@
 
 package com.wireguard.android.backend;
 
-import android.content.Context;
-import android.content.Intent;
-import android.os.Build;
-import android.os.ParcelFileDescriptor;
-import android.system.OsConstants;
 import android.util.Log;
 
 import com.proton.gopenpgp.wgAndroid.WgAndroid;
@@ -27,11 +22,6 @@ import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Set;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.FutureTask;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -45,32 +35,14 @@ import androidx.collection.ArraySet;
 public final class GoBackend implements Backend {
     private static final int DNS_RESOLUTION_RETRIES = 10;
     private static final String TAG = "WireGuard/GoBackend";
-    @Nullable private static AlwaysOnCallback alwaysOnCallback;
-    private static GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
-    private final Context context;
     @Nullable private Config currentConfig;
     @Nullable private Tunnel currentTunnel;
-    private int currentTunnelHandle = -1;
 
     /**
-     * Public constructor for GoBackend.
-     *
-     * @param context An Android {@link Context}
+     * Public constructor for GoBackend. The JNI library is replaced with the gomobile interface in
+     * the wgAndroid class, so there is nothing to load.
      */
-    public GoBackend(final Context context) {
-        // The JNI interface is replaced with gomobile interface in wgAndroid class.
-//        SharedLibraryLoader.loadSharedLibrary(context, "wg-go");
-        this.context = context;
-    }
-
-    /**
-     * Set a {@link AlwaysOnCallback} to be invoked when {@link VpnService} is started by the
-     * system's Always-On VPN mode.
-     *
-     * @param cb Callback to be invoked
-     */
-    public static void setAlwaysOnCallback(final AlwaysOnCallback cb) {
-        alwaysOnCallback = cb;
+    public GoBackend() {
     }
 
     // The JNI interface is replaced with gomobile interface in wgAndroid class.
@@ -124,9 +96,9 @@ public final class GoBackend implements Backend {
     @Override
     public Statistics getStatistics(final Tunnel tunnel) {
         final Statistics stats = new Statistics();
-        if (tunnel != currentTunnel || currentTunnelHandle == -1)
+        if (tunnel != currentTunnel)
             return stats;
-        final String config = WgAndroid.wgGetConfig(currentTunnelHandle);
+        final String config = WgAndroid.getConfig();
         if (config.equals(""))
             return stats;
         Key key = null;
@@ -185,24 +157,11 @@ public final class GoBackend implements Backend {
     }
 
     public void setNetworkAvailable(final boolean available) {
-        WgAndroid.wgSetNetworkAvailable(currentTunnelHandle, available);
+        WgAndroid.setNetworkAvailable(available);
     }
 
     public int getState() {
-        return (int) WgAndroid.wgGetState(currentTunnelHandle);
-    }
-
-    private static class SocketProtector implements com.proton.gopenpgp.wgAndroid.SocketProtector {
-
-        @Override public boolean protectFromVpn(final int fd) {
-            Log.i(TAG, "Protecting socket fd=" + fd);
-            try {
-                return vpnService.get(0, TimeUnit.MILLISECONDS).protect((int) fd);
-            } catch (final InterruptedException | ExecutionException | TimeoutException e) {
-                Log.e(TAG, "Unable to get VpnService, socket will not be protected", e);
-                return false;
-            }
-        }
+        return (int) WgAndroid.getState();
     }
 
     /**
@@ -212,7 +171,7 @@ public final class GoBackend implements Backend {
      */
     @Override
     public String getVersion() {
-        return WgAndroid.wgVersion();
+        return WgAndroid.getVersion();
     }
 
     /**
@@ -266,25 +225,7 @@ public final class GoBackend implements Backend {
             if (config == null)
                 throw new BackendException(Reason.TUNNEL_MISSING_CONFIG);
 
-            if (VpnService.prepare(context) != null)
-                throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
-
-            final VpnService service;
-            if (!vpnService.isDone()) {
-                Log.d(TAG, "Requesting to start VpnService");
-                context.startService(new Intent(context, VpnService.class));
-            }
-
-            try {
-                service = vpnService.get(2, TimeUnit.SECONDS);
-            } catch (final TimeoutException e) {
-                final Exception be = new BackendException(Reason.UNABLE_TO_START_VPN);
-                be.initCause(e);
-                throw be;
-            }
-            service.setOwner(this);
-
-            if (currentTunnelHandle != -1) {
+            if (currentTunnel != null) {
                 Log.w(TAG, "Tunnel already up");
                 return;
             }
@@ -311,164 +252,47 @@ public final class GoBackend implements Backend {
             // Build config
             final String goConfig = config.toWgUserspaceString();
 
-            // Create the vpn tunnel with android API
-            final VpnService.Builder builder = service.getBuilder();
-            builder.setSession(tunnel.getName());
-
-            for (final String excludedApplication : config.getInterface().getExcludedApplications())
-                builder.addDisallowedApplication(excludedApplication);
-
-            for (final String includedApplication : config.getInterface().getIncludedApplications())
-                builder.addAllowedApplication(includedApplication);
-
+            // The tunnel is a userspace netstack behind the local SOCKS5 proxy, so no VpnService TUN is
+            // established; the interface addresses, peer allowed IPs and DNS servers are handed to Go instead
             ArrayList<String> allowedSrcAddresses = new ArrayList<>();
             for (final InetNetwork addr : config.getInterface().getAddresses()) {
-                builder.addAddress(addr.getAddress(), addr.getMask());
                 // We assume here that address is a single IP
                 allowedSrcAddresses.add(addr.getAddress().getHostAddress());
             }
 
-            for (final InetAddress addr : config.getInterface().getDnsServers())
-                builder.addDnsServer(addr.getHostAddress());
-
-            for (final String dnsSearchDomain : config.getInterface().getDnsSearchDomains())
-                builder.addSearchDomain(dnsSearchDomain);
-
-            boolean sawDefaultRoute = false;
+            ArrayList<String> allowedIps = new ArrayList<>();
             for (final Peer peer : config.getPeers()) {
-                for (final InetNetwork addr : peer.getAllowedIps()) {
-                    if (addr.getMask() == 0)
-                        sawDefaultRoute = true;
-                    builder.addRoute(addr.getAddress(), addr.getMask());
-                }
+                for (final InetNetwork addr : peer.getAllowedIps())
+                    allowedIps.add(addr.getAddress().getHostAddress() + '/' + addr.getMask());
             }
 
-            // "Kill-switch" semantics
-            if (!(sawDefaultRoute && config.getPeers().size() == 1)) {
-                builder.allowFamily(OsConstants.AF_INET);
-                builder.allowFamily(OsConstants.AF_INET6);
+            ArrayList<String> dnsServers = new ArrayList<>();
+            for (final InetAddress addr : config.getInterface().getDnsServers())
+                dnsServers.add(addr.getHostAddress());
+
+            final int mtu = config.getInterface().getMtu().orElse(1280);
+
+            Log.d(TAG, "Go backend " + WgAndroid.getVersion());
+            try {
+                WgAndroid.startTunnel(tunnel.getName(), goConfig, socketType, String.join(",", allowedSrcAddresses), String.join(",", allowedIps), String.join(",", dnsServers), serverNameStrategy, mtu);
+            } catch (final Exception e) {
+                final Exception be = new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, -1);
+                be.initCause(e);
+                throw be;
             }
-
-            builder.setMtu(config.getInterface().getMtu().orElse(1280));
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                builder.setMetered(false);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
-                service.setUnderlyingNetworks(null);
-
-            builder.setBlocking(true);
-            try (final ParcelFileDescriptor tun = builder.establish()) {
-                if (tun == null)
-                    throw new BackendException(Reason.TUN_CREATION_ERROR);
-                Log.d(TAG, "Go backend " + WgAndroid.wgVersion());
-                currentTunnelHandle = WgAndroid.wgTurnOn(tunnel.getName(), tun.detachFd(), goConfig, socketType, new SocketProtector(), String.join(",", allowedSrcAddresses), serverNameStrategy);
-            }
-            if (currentTunnelHandle < 0)
-                throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, currentTunnelHandle);
 
             currentTunnel = tunnel;
             currentConfig = config;
         } else {
-            if (currentTunnelHandle == -1) {
+            if (currentTunnel == null) {
                 Log.w(TAG, "Tunnel already down");
                 return;
             }
-            int handleToClose = currentTunnelHandle;
             currentTunnel = null;
-            currentTunnelHandle = -1;
             currentConfig = null;
-            WgAndroid.wgTurnOff(handleToClose);
-            try {
-                vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
-            } catch (final TimeoutException ignored) { }
+            WgAndroid.stopTunnel();
         }
 
         tunnel.onStateChange(state);
-    }
-
-    /**
-     * Callback for {@link GoBackend} that is invoked when {@link VpnService} is started by the
-     * system's Always-On VPN mode.
-     */
-    public interface AlwaysOnCallback {
-        void alwaysOnTriggered();
-    }
-
-    // TODO: When we finally drop API 21 and move to API 24, delete this and replace with the ordinary CompletableFuture.
-    private static final class GhettoCompletableFuture<V> {
-        private final LinkedBlockingQueue<V> completion = new LinkedBlockingQueue<>(1);
-        private final FutureTask<V> result = new FutureTask<>(completion::peek);
-
-        public boolean complete(final V value) {
-            final boolean offered = completion.offer(value);
-            if (offered)
-                result.run();
-            return offered;
-        }
-
-        public V get() throws ExecutionException, InterruptedException {
-            return result.get();
-        }
-
-        public V get(final long timeout, final TimeUnit unit) throws ExecutionException, InterruptedException, TimeoutException {
-            return result.get(timeout, unit);
-        }
-
-        public boolean isDone() {
-            return !completion.isEmpty();
-        }
-
-        public GhettoCompletableFuture<V> newIncompleteFuture() {
-            return new GhettoCompletableFuture<>();
-        }
-    }
-
-    /**
-     * {@link android.net.VpnService} implementation for {@link GoBackend}
-     */
-    public static class VpnService extends android.net.VpnService {
-        @Nullable private GoBackend owner;
-
-        public Builder getBuilder() {
-            return new Builder();
-        }
-
-        @Override
-        public void onCreate() {
-            vpnService.complete(this);
-            super.onCreate();
-        }
-
-        @Override
-        public void onDestroy() {
-            if (owner != null) {
-                final Tunnel tunnel = owner.currentTunnel;
-                if (tunnel != null) {
-                    if (owner.currentTunnelHandle != -1)
-                        WgAndroid.wgTurnOff(owner.currentTunnelHandle);
-                    owner.currentTunnel = null;
-                    owner.currentTunnelHandle = -1;
-                    owner.currentConfig = null;
-                    tunnel.onStateChange(State.DOWN);
-                }
-            }
-            vpnService = vpnService.newIncompleteFuture();
-            super.onDestroy();
-        }
-
-        @Override
-        public int onStartCommand(@Nullable final Intent intent, final int flags, final int startId) {
-            vpnService.complete(this);
-            if (intent == null || intent.getComponent() == null || !intent.getComponent().getPackageName().equals(getPackageName())) {
-                Log.d(TAG, "Service started by Always-on VPN feature");
-                if (alwaysOnCallback != null)
-                    alwaysOnCallback.alwaysOnTriggered();
-            }
-            return super.onStartCommand(intent, flags, startId);
-        }
-
-        public void setOwner(final GoBackend owner) {
-            this.owner = owner;
-        }
     }
 }
